@@ -1,2 +1,2 @@
 # Stat_543-project
-Graduate project for catagorical data analysis.
+Hotel booking cancellations can leave a significant amount of money on the table for hotel owners while also contributing to issues with staffing and forecasting revenue. This project explores how booking information can be used to potentially predict whether future reservations will be cancelled. Two models are looked at in this project that attempt this, and the end result is tied to some possible options that a hotel owner is left with. The application of these sorts of models in this industry could potentially help increase profits/reduce losses for hotels.
