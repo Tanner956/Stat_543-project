@@ -1,0 +1,367 @@
+---
+title: "Using Logistic Models to Predict Hotel Cancellations"
+output: html_document
+date: "2026-11-30"
+---
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE,
+  message = FALSE)
+
+library(tidyverse)
+library(pROC)
+library(caret)
+library(corrplot)
+library(dplyr)
+library(DescTools)
+library(forcats)
+```
+
+
+The goal of this project is to take a data set and to see whether or not it is possible to predict if a given reservation will end up being canceled. This will be done by utilizing a logistic model in order to determine the probability of any given reservation being canceled, and then classifying each depending on a specific threshold that will be determined at a later stage. 
+
+
+```{r}
+dat = read.csv("https://raw.githubusercontent.com/rfordatascience/tidytuesday/master/data/2020/2020-02-11/hotels.csv")
+
+dat_model = dat %>%
+  select(
+    -reservation_status,
+    -reservation_status_date
+  )
+  
+
+```
+
+
+The data set is  the Hotel Booking Demand data set (Antonio, de Almeida, & Nunes, 2019, Data in Brief), and the response variable is is_canceled. This analysis will be looking at all of the response variables which include the following; hotel, lead time, arrival date year, arrival date week number, arrival date day of month, stays in weekend nights, stays in week nights, adults, children, babies, meal, country, market segment, distribution channel, is repeated guest, previous cancellations, previous bookings not canceled, reserved room type, assigned room type, booking changes, deposit type, agent, company, days in waiting list, customer, adr, required car parking spaces, and total special requests. There are three data points with children missing, but otherwise everything else is valid. Some of the categorical variables have a tremendous amount of groups with many that only have a single data point in them (agent, country, company), these categories get shrunk to their top 5 with the rest being classified as other. The other categorical variables just have groups with less than 10 data points each condensed into "other".  
+  The graph below shows that the response variable is a little imbalanced. This is something that will be addressed further on with the use of a weighted logistic model. 
+
+```{r}
+ggplot(dat_model, aes(x = factor(is_canceled)))+
+   geom_bar(fill = "steelblue") +
+  labs(
+    title = "Distribution of reservations canceled",
+    x = "canceled",
+    y = "Number of cancelations"
+  ) +
+  theme_minimal()
+
+```
+
+```{r, echo=FALSE, include=FALSE}
+numeric_hotels = dat_model %>%
+  select(where(is.numeric))
+
+
+corrmat = cor(numeric_hotels, use = "pairwise.complete.obs")
+
+corrmat
+
+sort((corrmat), decreasing = TRUE)
+
+
+
+```
+
+```{r}
+
+corrplot(corrmat,
+         method = "color",
+         type = "upper",
+         order = "hclust",
+         tl.col = "black",
+         tl.srt = 45,
+         tl.cex = 0.7)
+
+```
+
+Another interesting thing to note is that there appears to be a relatively high correlation between the arrival date week number and the arrival date week. Aside from that most of the other variables appear to have correlations much closer to 0. This data set also has three different deposit types and two different hotel types. Interestingly enough the cancellation rate is highest for the non refund deposit type. 
+```{r}
+dat_model %>%
+  group_by(deposit_type) %>%
+  summarise(
+    cancel_rate = mean(is_canceled, na.rm = TRUE),
+    n = n()
+  ) %>%
+  ggplot(aes(x = reorder(deposit_type, cancel_rate),
+             y = cancel_rate)) +
+  geom_col(fill = "steelblue") +
+  scale_y_continuous(labels = scales::percent) +
+  labs(
+    title = "Cancellation Rate by Deposit Type",
+    x = "Deposit Type",
+    y = "Cancellation Rate"
+  ) +
+  theme_minimal()
+
+dat_model %>%
+  group_by(hotel) %>%
+  summarise(
+    cancel_rate = mean(is_canceled, na.rm = TRUE),
+    n = n()
+  ) %>%
+  ggplot(aes(x = reorder(hotel, cancel_rate),
+             y = cancel_rate)) +
+  geom_col(fill = "steelblue") +
+  scale_y_continuous(labels = scales::percent) +
+  labs(
+    title = "Cancellation Rate by Hotel Type",
+    x = "Hotel type",
+    y = "Cancellation Rate"
+  ) +
+  theme_minimal()
+
+```
+
+```{r}
+dat_model %>%
+  group_by(arrival_date_year) %>%
+  summarise(
+    cancel_rate = mean(is_canceled, na.rm = TRUE),
+    n = n()
+  ) %>%
+  ggplot(aes(x = reorder(arrival_date_year, cancel_rate),
+             y = cancel_rate)) +
+  geom_col(fill = "steelblue") +
+  scale_y_continuous(labels = scales::percent) +
+  labs(
+    title = "Cancellation Rate by Year",
+    x = "Year",
+    y = "Cancellation Rate"
+  ) +
+  theme_minimal()
+```
+
+Something that isnt super surprising to find here is that cancellation rate seems to be fairly even across years.
+
+
+
+```{r}
+
+#this chunk deals with odd data points
+
+dat_model = dat_model %>%
+  mutate(agent = fct_lump_n(as.factor(agent), n = 5,
+                       other_level = "Other", ties.method = "first"),
+    country = fct_lump_n(as.factor(country), n = 5,
+                         other_level = "Other", ties.method = "first"),
+    company = fct_lump_n(as.factor(company), n = 5,
+                         other_level = "Other", ties.method = "first"))
+
+
+dat_model = dat_model %>%
+  mutate(across(
+    where(~ is.character(.x) | is.factor(.x)),
+    ~ fct_lump_min(.x, min = 10, other_level = "Other")
+  ))
+
+dat_model = dat_model %>%
+  filter(!is.na(children))
+
+dat_model = dat_model %>%
+  filter(assigned_room_type != "Other") %>%
+  droplevels()
+
+dat_model = dat_model %>%
+  filter(reserved_room_type != "Other") %>%
+  droplevels()
+
+dat_model = dat_model %>%
+  filter(distribution_channel != "Other") %>%
+  droplevels()
+
+
+```
+
+
+Cramer's V was calculated below to examine the association's between the response variable and the categorical variables in this data set. We see that deposit type and country seem to have the strongest associations, while arrival date month and meal had much weaker associations.
+
+```{r}
+#sorting for categorical for Cramer's V
+
+categorical_hotels = dat_model %>%
+  select(where(~ is.character(.x) | is.factor(.x)))
+
+cramer_results = sapply(categorical_hotels, function(x) {
+  CramerV(table(x, dat_model$is_canceled))
+})
+
+sort(cramer_results, decreasing = TRUE)
+
+
+```
+
+
+```{r}
+set.seed(200)
+
+train.inds = sample(1:nrow(dat_model), floor(.75*nrow(dat_model)), replace=F)
+hotel.tr = dat_model[train.inds,]  # split
+hotel.te = dat_model[-train.inds,]
+
+```
+
+The two models that will be compared here are a regular logistic model and a weighted logistic model. These two models will be compared using a stratified 5 fold cross validation set up. The data will be split into a training and a test set. 75% of the data will be for training and the remaining 25% of the data will be for testing. The purpose of the stratification is to provide more consistent and stable performance metrics between the two models. The weighted logistic model is being explored since it may help deal with the slightly unbalanced nature of the response variable. 
+
+```{r}
+set.seed(200)
+
+#this code gives the set up for the stratified 5 fold cross validation being done to determine how both the regular logistic regression compares to the weighted logistic regression. AI was used here to help get code set up in a way that allowed the cross validation to function properly and to help compare the two correctly.
+
+folds = createFolds(
+  factor(hotel.tr$is_canceled),
+  k = 5,
+  list = TRUE
+)
+
+cv.preds = lapply(folds, function(x) {
+
+  train = hotel.tr[-x, ]
+  valid = hotel.tr[x, ]
+
+  # logistic regression
+  mod = glm(is_canceled ~ .,
+             family = binomial,
+             data = train)
+
+  # class weights
+  n = nrow(train)
+  n0 = sum(train$is_canceled == 0)
+  n1 = sum(train$is_canceled == 1)
+
+  w = ifelse(train$is_canceled == 1,
+              n / (2 * n1),
+              n / (2 * n0))
+
+  # Weighted logistic regression
+  mod.weighted = glm(is_canceled ~ .,
+                      family = binomial,
+                      data = train,
+                      weights = w)
+
+  data.frame(
+    actual = valid$is_canceled,
+    standard = predict(mod, newdata = valid,
+                       type = "response"),
+    weighted = predict(mod.weighted, newdata = valid,
+                       type = "response")
+  )
+})
+
+#last chunk sets up the performance comparison
+
+cv.preds = do.call(rbind, cv.preds)
+
+metrics = function(probs, actual, threshold = 0.5) {
+
+  preds = ifelse(probs >= threshold, 1, 0)
+
+  sensitivity = mean(preds[actual == 1] == 1)
+  specificity = mean(preds[actual == 0] == 0)
+
+  c(
+    Accuracy = mean(preds == actual),
+    Sensitivity = sensitivity,
+    Specificity = specificity,
+    AUC = as.numeric(auc(actual, probs,
+                              levels = c(0, 1),
+                              direction = "<"))
+  )
+}
+
+thresholds = seq(0, 1, by = 0.001)
+
+acc.standard = sapply(thresholds, function(t) {
+  mean((cv.preds$standard >= t) == cv.preds$actual)
+})
+
+acc.weighted = sapply(thresholds, function(t) {
+  mean((cv.preds$weighted >= t) == cv.preds$actual)
+})
+
+best.standard = thresholds[which.max(acc.standard)]
+best.weighted = thresholds[which.max(acc.weighted)]
+
+
+```
+
+```{r}
+
+# this chunk creates the comparison table 
+
+cv.results <- rbind(
+  "Standard (Default)" =
+    metrics(cv.preds$standard, cv.preds$actual, 0.5),
+
+  "Standard (Optimized)" =
+    metrics(cv.preds$standard, cv.preds$actual,
+            best.standard),
+
+  "Weighted (Default)" =
+    metrics(cv.preds$weighted, cv.preds$actual, 0.5),
+
+  "Weighted (Optimized)" =
+    metrics(cv.preds$weighted, cv.preds$actual,
+            best.weighted)
+)
+
+knitr::kable(
+  cv.results,
+  digits = 3,
+  caption = "Cross-Validated Model Performance"
+)
+
+
+```
+
+Both of the models tested end up performing almost identical to each other. This is not that big of a surprise as the response variable wasn't actually that unbalanced to begin with. The weighted model will be used for the test set despite the performance being about the same since it specifically accounts for unbalanced data. 
+
+```{r, include = FALSE}
+#re setting up the weighted logistic regression to predict on the test set
+
+n = nrow(hotel.tr)
+n0 = sum(hotel.tr$is_canceled == 0)
+n1 = sum(hotel.tr$is_canceled == 1)
+
+w = ifelse(hotel.tr$is_canceled == 1,
+            n / (2 * n1),
+            n / (2 * n0))
+
+mod.weighted = glm(is_canceled ~ .,
+                    family = binomial,
+                    data = hotel.tr,
+                    weights = w)
+
+summary(mod.weighted)
+
+
+probs.weighted.test = predict(
+  mod.weighted,
+  newdata = hotel.te,
+  type = "response"
+)
+
+preds.weighted.test = ifelse(
+  probs.weighted.test >= best.weighted, 1, 0
+)
+
+table(
+  Predicted = preds.weighted.test,
+  Actual = hotel.te$is_canceled
+)
+
+```
+
+```{r}
+metrics(probs.weighted.test,
+        hotel.te$is_canceled,
+        threshold = best.weighted)
+
+
+```
+
+The table above shows that overall the weighted logistic regression performed quite well on the test data. with high scores in every category the weighted logistic regression is able to predict which reservations will end up being canceled for this data set fairly reliably. This sort of modeling could have some practical applications for hotel owners. Something like this could be used to predict how many people they need working based on how many reservations are expected to be canceled. This would allow for the owner to save on wages, but it also comes with the risk of being short staffed. Additionally the hotel owner could potentially look at booking more rooms than what is actually available based on the number of expected cancellations. This would allow for a potentially significant increase in earnings as a high rate of the non refundable deposits end in cancellation. Overbooking would also come with the risk of not having enough rooms for guests that arrive which would likely cost the hotel money in reimbursements. The threshold selected above was the number that maximized the accuracy of the model however any given hotel owner could instead choose a threshold based on the costs associated with their hotel and what they stand to gain from predicting correctly.
+
+
